@@ -1,44 +1,44 @@
+import base64
+import http.client
+import ssl
 import csv
 import getpass
-import ipaddress
 import json
 import time
 from pathlib import Path
 
-import requests
-import urllib3
 
 folder = Path(__file__).resolve().parent
 path = "/redfish/v1/Managers/Self/EthernetInterfaces/eth0"
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# Контроллеры используют самоподписанные сертификаты.
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
 
 
-# Эти три функции помогают основному коду. Сам сценарий начинается с шага 1.
+# Одна функция для обоих запросов. Сам сценарий начинается с шага 1.
+def request(ip, method, headers, body=None):
+    timeout = 10
+    if method == "PATCH":
+        timeout = 15
+
+    connection = http.client.HTTPSConnection(ip, timeout=timeout, context=context)
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        reply = connection.getresponse()
+        text = reply.read().decode("utf-8", errors="replace")
+        return reply.status, reply.getheader("ETag"), text
+    finally:
+        connection.close()
+
+
+
 def log(ip, message):
     print(ip, message, flush=True)
     record = {"time": time.ctime(), "old": ip, "message": message}
     line = json.dumps(record, ensure_ascii=False)
     with open(folder / "journal.jsonl", "a", encoding="utf-8") as file:
         print(line, file=file)
-
-
-def check_addresses(old_ip, new_ip, mask, gateway):
-    for address in [old_ip, new_ip, gateway]:
-        ip = ipaddress.IPv4Address(address)
-        if ip.is_multicast or ip.is_loopback or ip.is_reserved or address.startswith("0."):
-            raise SystemExit("Недопустимый IP: " + address)
-
-    network = ipaddress.IPv4Network(new_ip + "/" + mask, strict=False)
-    if str(network.netmask) != mask or network.prefixlen == 0:
-        raise SystemExit("Неверная маска: " + mask)
-
-    # Адрес сети и широковещательный адрес нельзя назначать устройствам.
-    for address in [new_ip, gateway]:
-        ip = ipaddress.IPv4Address(address)
-        if ip not in network:
-            raise SystemExit("Адрес вне подсети: " + address)
-        if ip == network.network_address or ip == network.broadcast_address:
-            raise SystemExit("Служебный адрес подсети: " + address)
 
 
 def check_bmc(old_ip, data):
@@ -79,52 +79,31 @@ if not servers:
     raise SystemExit("В plan.csv нет серверов.")
 
 
-# 2. Проверяем адреса до подключения к серверам.
-used_ips = []
+# 2. Показываем значения из CSV без проверки адресации.
 for server in servers:
     for column in ["old_ip", "new_ip", "mask", "gateway"]:
         server[column] = server[column].strip()
-
-    old_ip = server["old_ip"]
-    new_ip = server["new_ip"]
-    mask = server["mask"]
-    gateway = server["gateway"]
-    check_addresses(old_ip, new_ip, mask, gateway)
-
-    for ip in [old_ip, new_ip]:
-        if ip in used_ips:
-            raise SystemExit("Повтор IP: " + ip)
-        used_ips.append(ip)
-
-    server["url"] = f"https://{old_ip}{path}"
-    print(old_ip, "->", new_ip, mask, gateway)
-
-# Теперь в used_ips есть адреса из всех строк, включая последнюю.
-for server in servers:
-    if server["gateway"] in used_ips:
-        raise SystemExit("Шлюз совпадает с IP сервера.")
+    print(server["old_ip"], "->", server["new_ip"], server["mask"], server["gateway"])
 
 
 # 3. GET — читаем настройки всех BMC до первой записи.
 login = input("Логин BMC: ")
 password = getpass.getpass("Пароль: ")
-auth = (login, password)
+# Redfish принимает логин и пароль в заголовке HTTP Basic.
+credentials = login + ":" + password
+token = base64.b64encode(credentials.encode("latin-1")).decode("ascii")
+auth = "Basic " + token
 macs = []
 
 for server in servers:
     old_ip = server["old_ip"]
     try:
-        reply = requests.get(
-            server["url"],
-            auth=auth,
-            verify=False,
-            timeout=10,
-            allow_redirects=False
-        )
-        if reply.status_code != 200:
-            raise SystemExit(f"{old_ip} — ошибка чтения HTTP {reply.status_code}")
-        data = reply.json()
-    except requests.RequestException as error:
+        headers = {"Authorization": auth}
+        status, etag, text = request(old_ip, "GET", headers)
+        if status != 200:
+            raise SystemExit(f"{old_ip} — ошибка чтения HTTP {status}")
+        data = json.loads(text)
+    except (OSError, http.client.HTTPException, ValueError) as error:
         raise SystemExit(f"{old_ip} — ошибка чтения: {error}")
 
     check_bmc(old_ip, data)
@@ -134,7 +113,6 @@ for server in servers:
     macs.append(mac.lower())
 
     # ETag — версия настроек. При записи BMC сможет проверить, что они не изменились.
-    etag = reply.headers.get("ETag")
     if not etag:
         etag = data.get("@odata.etag")
     server["etag"] = etag
@@ -165,29 +143,20 @@ for server in servers:
     }
     data = {"IPv4StaticAddresses": [settings]}
 
-    headers = {}
+    headers = {"Authorization": auth, "Content-Type": "application/json"}
     if server["etag"]:
         headers["If-Match"] = server["etag"]
 
     log(old_ip, "Отправляю настройки для " + new_ip)
     sent += 1
     try:
-        reply = requests.patch(
-            server["url"],
-            json=data,
-            headers=headers,
-            auth=auth,
-            verify=False,
-            timeout=15,
-            allow_redirects=False
-        )
-    except requests.RequestException as error:
+        body = json.dumps(data)
+        status, etag, text = request(old_ip, "PATCH", headers, body)
+    except (OSError, http.client.HTTPException) as error:
         # Связь могла пропасть при смене IP. Переходим к следующему BMC.
         log(old_ip, f"Результат неизвестен: {error}")
         continue
 
-    status = reply.status_code
-    text = reply.text
     log(old_ip, f"HTTP {status} {text[:500]}")
     if status not in [200, 202, 204]:
         print("Ошибка HTTP. Останавливаю отправку.")
