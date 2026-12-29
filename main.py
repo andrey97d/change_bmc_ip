@@ -2,131 +2,179 @@ import csv
 import getpass
 import ipaddress
 import json
-import os
 import time
 from pathlib import Path
 
 import requests
 import urllib3
 
-# Все файлы лежат рядом со скриптом.
-os.chdir(Path(__file__).resolve().parent)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+folder = Path(__file__).resolve().parent
 path = "/redfish/v1/Managers/Self/EthernetInterfaces/eth0"
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
-def log(ip, result):
-    print(ip, result, flush=True)
-    record = {"time": time.ctime(), "old": ip, "message": result}
-    with open("journal.jsonl", "a") as file:
-        file.write(json.dumps(record, ensure_ascii=False) + "\n")
+# Эти три функции помогают основному коду. Сам сценарий начинается с шага 1.
+def log(ip, message):
+    print(ip, message, flush=True)
+    record = {"time": time.ctime(), "old": ip, "message": message}
+    line = json.dumps(record, ensure_ascii=False)
+    with open(folder / "journal.jsonl", "a", encoding="utf-8") as file:
+        print(line, file=file)
 
 
-# 1. Читаем таблицу и проверяем адреса.
-with open("plan.csv", encoding="utf-8-sig") as file:
-    separator = ","
-    if ";" in file.readline():
-        separator = ";"
-    file.seek(0)
-    servers = list(csv.DictReader(file, delimiter=separator))
-
-if not servers:
-    raise SystemExit("В plan.csv нет серверов.")
-
-used = []
-for server in servers:
-    old = server["old_ip"].strip()
-    new = server["new_ip"].strip()
-    mask = server["mask"].strip()
-    gateway = server["gateway"].strip()
-
-    network = ipaddress.IPv4Network(new + "/" + mask, strict=False)
-    if str(network.netmask) != mask or network.prefixlen == 0:
-        raise SystemExit("Неверная маска: " + mask)
-    for address in [old, new, gateway]:
+def check_addresses(old_ip, new_ip, mask, gateway):
+    for address in [old_ip, new_ip, gateway]:
         ip = ipaddress.IPv4Address(address)
         if ip.is_multicast or ip.is_loopback or ip.is_reserved or address.startswith("0."):
             raise SystemExit("Недопустимый IP: " + address)
-    for address in [new, gateway]:
+
+    network = ipaddress.IPv4Network(new_ip + "/" + mask, strict=False)
+    if str(network.netmask) != mask or network.prefixlen == 0:
+        raise SystemExit("Неверная маска: " + mask)
+
+    # Адрес сети и широковещательный адрес нельзя назначать устройствам.
+    for address in [new_ip, gateway]:
         ip = ipaddress.IPv4Address(address)
-        if ip not in network or ip == network.network_address or ip == network.broadcast_address:
-            raise SystemExit("Проверьте IP и шлюз для " + old)
-    for address in [old, new]:
-        if address in used:
-            raise SystemExit("Повтор IP: " + address)
-        used.append(address)
-
-    server["old_ip"] = old
-    server["target"] = {"Address": new, "SubnetMask": mask, "Gateway": gateway}
+        if ip not in network:
+            raise SystemExit("Адрес вне подсети: " + address)
+        if ip == network.network_address or ip == network.broadcast_address:
+            raise SystemExit("Служебный адрес подсети: " + address)
 
 
+def check_bmc(old_ip, data):
+    dhcp = data["DHCPv4"]["DHCPEnabled"]
+    if dhcp is not False:
+        raise SystemExit(old_ip + " — проверьте DHCP")
+
+    # Сравниваем действующие настройки с сохранёнными на BMC.
+    active = data["IPv4Addresses"]
+    saved = data["IPv4StaticAddresses"]
+    if len(active) != 1 or len(saved) != 1:
+        raise SystemExit(old_ip + " — нужен один статический IP")
+
+    current = active[0]
+    static = saved[0]
+    if current["Address"] != old_ip:
+        raise SystemExit(old_ip + " — IP не совпадает с eth0")
+
+    for key in ["Address", "SubnetMask", "Gateway"]:
+        if not current[key] or current[key] != static[key]:
+            raise SystemExit(old_ip + " — проверьте " + key)
+
+
+# 1. Читаем plan.csv. Одна строка — один сервер.
+with open(folder / "plan.csv", encoding="utf-8-sig") as file:
+    lines = file.readlines()
+
+if not lines:
+    raise SystemExit("Файл plan.csv пуст.")
+
+separator = ","
+if ";" in lines[0]:
+    separator = ";"
+
+rows = csv.DictReader(lines, delimiter=separator)
+servers = list(rows)
+if not servers:
+    raise SystemExit("В plan.csv нет серверов.")
+
+
+# 2. Проверяем адреса до подключения к серверам.
+used_ips = []
 for server in servers:
-    old = server["old_ip"]
-    target = server["target"]
-    if target["Gateway"] in used:
-        raise SystemExit("Шлюз совпадает с IP сервера.")
-    print(old, "->", target["Address"], target["SubnetMask"], target["Gateway"])
+    for column in ["old_ip", "new_ip", "mask", "gateway"]:
+        server[column] = server[column].strip()
 
-# 2. До записи читаем текущие настройки.
+    old_ip = server["old_ip"]
+    new_ip = server["new_ip"]
+    mask = server["mask"]
+    gateway = server["gateway"]
+    check_addresses(old_ip, new_ip, mask, gateway)
+
+    for ip in [old_ip, new_ip]:
+        if ip in used_ips:
+            raise SystemExit("Повтор IP: " + ip)
+        used_ips.append(ip)
+
+    server["url"] = f"https://{old_ip}{path}"
+    print(old_ip, "->", new_ip, mask, gateway)
+
+# Теперь в used_ips есть адреса из всех строк, включая последнюю.
+for server in servers:
+    if server["gateway"] in used_ips:
+        raise SystemExit("Шлюз совпадает с IP сервера.")
+
+
+# 3. GET — читаем настройки всех BMC до первой записи.
 login = input("Логин BMC: ")
 password = getpass.getpass("Пароль: ")
 auth = (login, password)
 macs = []
 
 for server in servers:
-    old = server["old_ip"]
-    url = "https://" + old + path
+    old_ip = server["old_ip"]
     try:
-        reply = requests.get(url, auth=auth, verify=False, timeout=10, allow_redirects=False)
+        reply = requests.get(
+            server["url"],
+            auth=auth,
+            verify=False,
+            timeout=10,
+            allow_redirects=False
+        )
         if reply.status_code != 200:
-            raise SystemExit(f"{old} — ошибка чтения HTTP {reply.status_code}")
+            raise SystemExit(f"{old_ip} — ошибка чтения HTTP {reply.status_code}")
         data = reply.json()
     except requests.RequestException as error:
-        raise SystemExit(f"{old} — ошибка чтения: {error}")
+        raise SystemExit(f"{old_ip} — ошибка чтения: {error}")
 
-    if data["DHCPv4"]["DHCPEnabled"] is not False:
-        raise SystemExit(old + " — включён DHCP")
-    if len(data["IPv4Addresses"]) != 1 or len(data["IPv4StaticAddresses"]) != 1:
-        raise SystemExit(old + " — нужен один статический IP")
-    current = data["IPv4Addresses"][0]
-    if current["Address"] != old:
-        raise SystemExit(old + " — IP не совпадает с eth0")
-    for key in ["Address", "SubnetMask", "Gateway"]:
-        if not current[key] or current[key] != data["IPv4StaticAddresses"][0][key]:
-            raise SystemExit(old + " — проверьте " + key)
+    check_bmc(old_ip, data)
     mac = data["MACAddress"]
     if not mac or mac.lower() in macs:
-        raise SystemExit(old + " — MAC отсутствует или повторяется")
+        raise SystemExit(old_ip + " — MAC отсутствует или повторяется")
     macs.append(mac.lower())
-    server["etag"] = reply.headers.get("ETag") or data.get("@odata.etag")
-    log(old, f"MAC {mac}, исходные настройки {current}")
+
+    # ETag — версия настроек. При записи BMC сможет проверить, что они не изменились.
+    etag = reply.headers.get("ETag")
+    if not etag:
+        etag = data.get("@odata.etag")
+    server["etag"] = etag
+
+    current = data["IPv4Addresses"][0]
+    log(old_ip, f"MAC {mac}, исходные настройки {current}")
 
 
-# 3. Одно подтверждение для всех серверов.
-print("Будет изменено серверов:", len(servers))
-if input("Для записи введите ДА: ") != "ДА":
+# 4. Подтверждаем запись один раз для всей таблицы.
+total = len(servers)
+print("Будет изменено серверов:", total)
+answer = input("Для записи введите ДА: ")
+if answer != "ДА":
     print("Отменено.")
     raise SystemExit(0)
 
 
-# 4. Отправляем новые настройки.
-accepted = 0
+# 5. PATCH — отправляем IP, маску и шлюз одним запросом на каждый BMC.
 sent = 0
+accepted = 0
 for server in servers:
-    old = server["old_ip"]
-    target = server["target"]
-    url = "https://" + old + path
+    old_ip = server["old_ip"]
+    new_ip = server["new_ip"]
+    settings = {
+        "Address": new_ip,
+        "SubnetMask": server["mask"],
+        "Gateway": server["gateway"]
+    }
+    data = {"IPv4StaticAddresses": [settings]}
 
     headers = {}
     if server["etag"]:
         headers["If-Match"] = server["etag"]
 
+    log(old_ip, "Отправляю настройки для " + new_ip)
     sent += 1
-    log(old, "Отправляю настройки для " + target["Address"])
     try:
         reply = requests.patch(
-            url,
-            json={"IPv4StaticAddresses": [target]},
+            server["url"],
+            json=data,
             headers=headers,
             auth=auth,
             verify=False,
@@ -134,19 +182,23 @@ for server in servers:
             allow_redirects=False
         )
     except requests.RequestException as error:
-        log(old, "Результат неизвестен: " + str(error))
+        # Связь могла пропасть при смене IP. Переходим к следующему BMC.
+        log(old_ip, f"Результат неизвестен: {error}")
         continue
 
-    log(old, f"HTTP {reply.status_code} {reply.text[:500]}")
-    if reply.status_code not in [200, 202, 204]:
+    status = reply.status_code
+    text = reply.text
+    log(old_ip, f"HTTP {status} {text[:500]}")
+    if status not in [200, 202, 204]:
         print("Ошибка HTTP. Останавливаю отправку.")
         break
-    if "ExtendedInfo" in reply.text or '"error"' in reply.text:
+    if "ExtendedInfo" in text or '"error"' in text:
         print("Проверьте ответ BMC. Останавливаю отправку.")
         break
     accepted += 1
 
 
-print("По плану:", len(servers), "Отправлено:", sent, "Принято:", accepted)
-if accepted != len(servers):
+# 6. HTTP 202 означает, что BMC принял задачу.
+print("По плану:", total, "Отправлено:", sent, "Принято:", accepted)
+if accepted != total:
     raise SystemExit(1)
