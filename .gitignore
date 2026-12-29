@@ -1,0 +1,14 @@
+plan.csv
+*.json
+*.jsonl
+*.sent
+.lock
+__pycache__/
+.venv/
+.env
+.DS_Store
+
+bmc-inventory-*.zip
+lan.txt
+
+IMG_6706.JPG
