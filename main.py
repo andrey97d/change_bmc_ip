@@ -1,173 +1,173 @@
-import base64
 import http.client
+import base64
 import ssl
-import csv
-import getpass
 import json
-import time
-from pathlib import Path
+import csv
+import ipaddress
 
 
-folder = Path(__file__).resolve().parent
+
+username = ""
+password = ""
+
+
+credentials = f"{username}:{password}".encode("utf-8")
+token = base64.b64encode(credentials).decode("utf-8")
+headers = {
+    "Authorization" : f"Basic {token}",
+    "Content-Type" : "application/json",
+    "If-Match" : "*"
+}
+
 path = "/redfish/v1/Managers/Self/EthernetInterfaces/eth0"
-# Контроллеры используют самоподписанные сертификаты.
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+context = ssl.create_default_context()
 context.check_hostname = False
 context.verify_mode = ssl.CERT_NONE
 
 
-# Одна функция для обоих запросов. Сам сценарий начинается с шага 1.
-def request(ip, method, headers, body=None):
-    timeout = 10
-    if method == "PATCH":
-        timeout = 15
-
-    connection = http.client.HTTPSConnection(ip, timeout=timeout, context=context)
+def request(ip, method, path, headers, body=None):
+    connection = http.client.HTTPSConnection(ip, timeout=10, context=context)
     try:
-        connection.request(method, path, body=body, headers=headers)
-        reply = connection.getresponse()
-        text = reply.read().decode("utf-8", errors="replace")
-        return reply.status, reply.getheader("ETag"), text
+        connection.request(method, path, headers=headers, body=body)
+        response = connection.getresponse()
+        status = response.status
+        data = response.read()
     finally:
         connection.close()
+    return status, data
+
+ 
+def check_bmc(ip, bmc_data):
+    current_dhcp = bmc_data["DHCPv4"]["DHCPEnabled"]
+    current_ip = bmc_data["IPv4Addresses"][0]["Address"]
+    if current_dhcp is False and  current_ip == ip:
+        return True
+    else:
+        return False
 
 
-
-def log(ip, message):
-    print(ip, message, flush=True)
-    record = {"time": time.ctime(), "old": ip, "message": message}
-    line = json.dumps(record, ensure_ascii=False)
-    with open(folder / "journal.jsonl", "a", encoding="utf-8") as file:
-        print(line, file=file)
-
-
-def check_bmc(old_ip, data):
-    dhcp = data["DHCPv4"]["DHCPEnabled"]
-    if dhcp is not False:
-        raise SystemExit(old_ip + " — проверьте DHCP")
-
-    # Сравниваем действующие настройки с сохранёнными на BMC.
-    active = data["IPv4Addresses"]
-    saved = data["IPv4StaticAddresses"]
-    if len(active) != 1 or len(saved) != 1:
-        raise SystemExit(old_ip + " — нужен один статический IP")
-
-    current = active[0]
-    static = saved[0]
-    if current["Address"] != old_ip:
-        raise SystemExit(old_ip + " — IP не совпадает с eth0")
-
-    for key in ["Address", "SubnetMask", "Gateway"]:
-        if not current[key] or current[key] != static[key]:
-            raise SystemExit(old_ip + " — проверьте " + key)
+def build_payload(new_ip, new_mask, new_gateway):
+    settings = {
+    "Address": new_ip,
+    "Gateway": new_gateway,
+    "SubnetMask": new_mask
+    }
+    payload = {
+        "IPv4StaticAddresses": [settings]
+    }
+    body = json.dumps(payload, indent=4)
+    return body
 
 
-# 1. Читаем plan.csv. Одна строка — один сервер.
-with open(folder / "plan.csv", encoding="utf-8-sig") as file:
-    lines = file.readlines()
+def read_csv(filename):
+    servers = []
+    with open(file=filename, newline='') as csvfile:
+        reader = csv.DictReader(csvfile, delimiter=";")
+        for row in reader:
+            servers.append(row)
+    return servers
 
-if not lines:
-    raise SystemExit("Файл plan.csv пуст.")
+def validate_network(new_ip, new_mask, new_gateway):
 
-separator = ","
-if ";" in lines[0]:
-    separator = ";"
-
-rows = csv.DictReader(lines, delimiter=separator)
-servers = list(rows)
-if not servers:
-    raise SystemExit("В plan.csv нет серверов.")
-
-
-# 2. Показываем значения из CSV без проверки адресации.
-for server in servers:
-    for column in ["old_ip", "new_ip", "mask", "gateway"]:
-        server[column] = server[column].strip()
-    print(server["old_ip"], "->", server["new_ip"], server["mask"], server["gateway"])
-
-
-# 3. GET — читаем настройки всех BMC до первой записи.
-login = input("Логин BMC: ")
-password = getpass.getpass("Пароль: ")
-# Redfish принимает логин и пароль в заголовке HTTP Basic.
-credentials = login + ":" + password
-token = base64.b64encode(credentials.encode("latin-1")).decode("ascii")
-auth = "Basic " + token
-macs = []
-
-for server in servers:
-    old_ip = server["old_ip"]
     try:
-        headers = {"Authorization": auth}
-        status, etag, text = request(old_ip, "GET", headers)
-        if status != 200:
-            raise SystemExit(f"{old_ip} — ошибка чтения HTTP {status}")
-        data = json.loads(text)
-    except (OSError, http.client.HTTPException, ValueError) as error:
-        raise SystemExit(f"{old_ip} — ошибка чтения: {error}")
-
-    check_bmc(old_ip, data)
-    mac = data["MACAddress"]
-    if not mac or mac.lower() in macs:
-        raise SystemExit(old_ip + " — MAC отсутствует или повторяется")
-    macs.append(mac.lower())
-
-    # ETag — версия настроек. При записи BMC сможет проверить, что они не изменились.
-    if not etag:
-        etag = data.get("@odata.etag")
-    server["etag"] = etag
-
-    current = data["IPv4Addresses"][0]
-    log(old_ip, f"MAC {mac}, исходные настройки {current}")
+        ip = ipaddress.IPv4Address(new_ip)
+        network = ipaddress.IPv4Network(f"{new_ip}/{new_mask}", strict=False)
+        gateway = ipaddress.IPv4Address(new_gateway)
+        if gateway not in network:
+            return False
+        if ip == network.network_address:
+            return False
+        if ip == network.broadcast_address:
+            return False
+        if gateway == network.network_address:
+            return False
+        if gateway == network.broadcast_address:
+            return False
+        if ip == gateway:
+            return False
+    except ValueError:
+        return False
+    return True
 
 
-# 4. Подтверждаем запись один раз для всей таблицы.
-total = len(servers)
-print("Будет изменено серверов:", total)
-answer = input("Для записи введите ДА: ")
-if answer != "ДА":
-    print("Отменено.")
-    raise SystemExit(0)
+def check_duplicates(servers):
+    old_ips = set()
+    new_ips = set()
+    for server in servers:
+        old_ip = server["old_ip"]
+        new_ip = server["new_ip"]
+        if old_ip in old_ips:
+            print(f"Duplicate old IP: {old_ip}")
+            return False
+        if new_ip in new_ips:
+            print(f"Duplicate new IP: {new_ip}")
+            return False
+        old_ips.add(old_ip)
+        new_ips.add(new_ip)
+    return True 
+
+servers = read_csv("plan.csv")
 
 
-# 5. PATCH — отправляем IP, маску и шлюз одним запросом на каждый BMC.
-sent = 0
-accepted = 0
+if check_duplicates(servers) is False:
+    print("Duplicates ip in plan.csv file")
+    raise SystemExit(1)
+
+ready_servers = []
+failed_servers = []
+
 for server in servers:
     old_ip = server["old_ip"]
     new_ip = server["new_ip"]
-    settings = {
-        "Address": new_ip,
-        "SubnetMask": server["mask"],
-        "Gateway": server["gateway"]
-    }
-    data = {"IPv4StaticAddresses": [settings]}
-
-    headers = {"Authorization": auth, "Content-Type": "application/json"}
-    if server["etag"]:
-        headers["If-Match"] = server["etag"]
-
-    log(old_ip, "Отправляю настройки для " + new_ip)
-    sent += 1
-    try:
-        body = json.dumps(data)
-        status, etag, text = request(old_ip, "PATCH", headers, body)
-    except (OSError, http.client.HTTPException) as error:
-        # Связь могла пропасть при смене IP. Переходим к следующему BMC.
-        log(old_ip, f"Результат неизвестен: {error}")
+    new_mask = server["mask"]
+    new_gateway = server["gateway"]
+    valid = validate_network(new_ip=new_ip, new_mask=new_mask, new_gateway=new_gateway)
+    if valid is False:
+        failed_servers.append(server)
+        print(f"Error validate IP {old_ip}")
         continue
+    try:
+        status, data = request(old_ip, method="GET", path=path, headers=headers)
+        if status != 200:
+            failed_servers.append(server)
+            print(f"Error {old_ip} - {status}")
+            continue
+        data = json.loads(data)
+        result = check_bmc(ip=old_ip, bmc_data=data)
+        if result is False:
+            failed_servers.append(server)
+            print("BMC check failure")
+            continue
+        else:
+            ready_servers.append(server)
+            print("BMC Check successful")
+    except (OSError, http.client.HTTPException) as error:
+        failed_servers.append(server)
+        print(f"GET result unknown {old_ip} and {error}")
+        continue
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+        failed_servers.append(server)
+        print(f"Error json  {old_ip} and {error}")
+        continue
+print(f"Ready servers: {len(ready_servers)}")
+print(f"Failed servers: {len(failed_servers)}")
 
-    log(old_ip, f"HTTP {status} {text[:500]}")
-    if status not in [200, 202, 204]:
-        print("Ошибка HTTP. Останавливаю отправку.")
-        break
-    if "ExtendedInfo" in text or '"error"' in text:
-        print("Проверьте ответ BMC. Останавливаю отправку.")
-        break
-    accepted += 1
-
-
-# 6. HTTP 202 означает, что BMC принял задачу.
-print("По плану:", total, "Отправлено:", sent, "Принято:", accepted)
-if accepted != total:
-    raise SystemExit(1)
+for server in ready_servers:
+    old_ip = server["old_ip"]
+    new_ip = server["new_ip"]
+    new_mask = server["mask"]
+    new_gateway = server["gateway"]
+    body = build_payload(
+        new_ip,
+        new_mask,
+        new_gateway
+    )
+    try:
+        status, data = request(ip=old_ip, method="PATCH", path=path, headers=headers, body=body)
+        print(f"{old_ip} -> {new_ip}: {status}")
+        
+        if status not in (200, 202, 204):
+            print(data.decode("utf-8", errors="replace"))
+    except (OSError, http.client.HTTPException) as error:
+        print(f"PATCH result unknown: {old_ip} : {error}")
